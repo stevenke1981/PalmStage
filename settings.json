@@ -1,0 +1,14 @@
+{
+  "camera_index": 0,
+  "style": "amber",
+  "sound": false,
+  "gestures": {
+    "drag": "drag",
+    "resize": "resize",
+    "snap_left": "snap_left",
+    "snap_right": "snap_right",
+    "minimize": "minimize",
+    "cast": "cast"
+  },
+  "skills": {}
+}

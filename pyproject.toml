@@ -1,0 +1,18 @@
+[project]
+name = "palmstage"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["mediapipe==0.10.21", "PySide6>=6.10,<6.11", "opencv-contrib-python>=4.10,<4.12"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11", "mypy>=1.15"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.mypy]
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["mediapipe.*", "cv2.*"]
+ignore_missing_imports = true
