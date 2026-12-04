@@ -4,3 +4,13 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+
+# Local sessions, exported paths, and source media stay private.
+evidence/**
+!evidence/effects-final.mp4
+!evidence/effects-final-filled.png
+assets/
+PalmStage-path*.json
+*.log
+.env
+.env.*
