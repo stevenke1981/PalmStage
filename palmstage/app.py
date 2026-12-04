@@ -46,6 +46,7 @@ from shiboken6 import VoidPtr
 
 from .bindings import SkillBinding, parse_bindings, send_shortcut
 from .diagnostics import Diagnostics, FrameRate
+from .dismiss_gesture import DismissGesture
 from .drawing_gestures import DrawingGestureEngine
 from .fullscreen import ImmersivePreview
 from .gestures import Event, GestureEngine
@@ -219,6 +220,10 @@ class Panel(QWidget):
         self.diagnostics = diagnostics
         self.engine = GestureEngine()
         self.drawing_gestures = DrawingGestureEngine()
+        self.dismiss_gesture = DismissGesture()
+        self.dismiss_test = False
+        self.dismiss_phase = "idle"
+        self.dismiss_count = 0
         self.command_active = False
         self.command_message = ""
         self.command_message_until = 0.0
@@ -611,7 +616,9 @@ class Panel(QWidget):
     def _set_mode(self, mode: str) -> None:
         if mode != "live":
             self.voice_action.setChecked(False)
-        self.voice_action.setEnabled(mode == "live" and self.voice_listener is None)
+        self.voice_action.setEnabled(
+            mode == "live" and not self.dismiss_test and self.voice_listener is None
+        )
         self.path_controls.active = mode == "live"
         self.path_controls.refresh()
         self.mode = mode
@@ -995,6 +1002,8 @@ class Panel(QWidget):
 
     def _reset_drawing_commands(self) -> None:
         self.drawing_gestures.reset()
+        self.dismiss_gesture.reset()
+        self.dismiss_phase = "idle"
         self.command_active = False
         self.command_message = ""
         self.command_message_until = 0.0
@@ -1002,6 +1011,26 @@ class Panel(QWidget):
 
     def _handle_drawing_command(self, sample: CameraSample) -> bool:
         drawing = self.preview.drawing
+        if self.dismiss_test:
+            state_x = self.dismiss_gesture.update(sample.hands, sample.timestamp)
+            self.dismiss_phase = state_x.phase
+            if state_x.fired:
+                self.path_controls.clear()
+                self.dismiss_count += 1
+                self.command_message = "收到「不要」：已清除筆跡"
+                self.command_message_until = sample.timestamp + 1.5
+            if sample.timestamp < self.command_message_until:
+                self.preview.set_drawing_hint(self.command_message, 1.0)
+            elif state_x.phase == "armed":
+                self.preview.set_drawing_hint(
+                    "已看到 X，現在用同一隻手朝鏡頭推", state_x.progress
+                )
+            else:
+                self.preview.set_drawing_hint("單手食指畫 X → 同手朝鏡頭推", 0.0)
+            if state_x.phase in ("armed", "fired"):
+                drawing.break_stroke()
+            # In this isolated test, only the index path and dismissal run.
+            return state_x.phase in ("armed", "fired") or not drawing.recording
         if not (drawing.recording or drawing.strokes or self.command_active):
             if sample.timestamp >= self.command_message_until:
                 self.preview.set_drawing_hint("", 0.0)
@@ -1062,7 +1091,7 @@ class Panel(QWidget):
                 self.voice_listener.stop()
             self.voice_action.setText("啟用語音控制")
             return
-        if self.mode != "live" or self.voice_listener is not None:
+        if self.mode != "live" or self.dismiss_test or self.voice_listener is not None:
             self.voice_action.setChecked(False)
             return
         listener = VoiceListener()
@@ -1108,7 +1137,7 @@ class Panel(QWidget):
             self.voice_listener = None
             self.voice_action.setChecked(False)
             self.voice_action.setText("啟用語音控制")
-            self.voice_action.setEnabled(self.mode == "live")
+            self.voice_action.setEnabled(self.mode == "live" and not self.dismiss_test)
             listener.deleteLater()
 
     def _voice_command(self, command: str) -> None:
@@ -1216,7 +1245,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="以全螢幕開啟即時預覽（需加上 --live）",
     )
+    parser.add_argument(
+        "--test-dismiss", action="store_true", help="全螢幕單測單手畫 X 再前推清除筆跡"
+    )
     arguments = parser.parse_args(argv)
+    if arguments.test_dismiss:
+        if arguments.demo or arguments.voice:
+            parser.error(
+                "--test-dismiss 使用真實相機單測手勢，不能搭配 --demo 或 --voice"
+            )
+        arguments.live = arguments.camera_main = arguments.fullscreen = True
     if arguments.fullscreen and not arguments.live:
         parser.error("--fullscreen 需要搭配 --live")
     if arguments.voice and not arguments.live:
@@ -1228,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
     config, message = Config.read(arguments.config)
     diagnostics = Diagnostics(arguments.diagnostics) if arguments.diagnostics else None
     panel = Panel(config, message, NativeController(), diagnostics)
+    panel.dismiss_test = arguments.test_dismiss
     panel.set_camera_main(arguments.camera_main)
     if arguments.fullscreen:
         panel.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -1261,6 +1300,12 @@ def main(argv: list[str] | None = None) -> int:
 
         def start_live() -> None:
             panel.toggle_camera()
+            if (
+                panel.dismiss_test
+                and panel.mode == "live"
+                and not panel.preview.drawing.recording
+            ):
+                panel.path_controls.record.trigger()
             if arguments.fullscreen:
                 panel.set_immersive(True)
             if arguments.voice:

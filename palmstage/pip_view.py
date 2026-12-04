@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from math import isfinite
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -76,6 +76,8 @@ class PictureInPicture(QWidget):
         self.camera_main = False
         self._immersive = False
         self._immersive_corner = 0
+        self._painted_inset = QRect()
+        self._painted_camera = QRect()
         self._title = ""
         self._inset_pressed = False
         self._surface_pressed = False
@@ -118,8 +120,26 @@ class PictureInPicture(QWidget):
         self.update()
 
     def set_window_frame(self, frame: QImage) -> None:
+        if self._window.cacheKey() == frame.cacheKey():
+            return
+        same_size = frame.size() == self._window.size()
         self._window = frame
-        self.update()
+        if (
+            self._immersive
+            and self.camera_main
+            and same_size
+            and self._separate_inset()
+        ):
+            self.update(self._painted_inset)
+        else:
+            self.update()
+
+    def _separate_inset(self) -> bool:
+        return (
+            self._painted_inset.isValid()
+            and self._painted_camera.isValid()
+            and not self._painted_camera.intersects(self._painted_inset)
+        )
 
     def set_window_title(self, title: str) -> None:
         self._title = " ".join(title.split())
@@ -215,6 +235,22 @@ class PictureInPicture(QWidget):
         if not self.camera_main:
             return bounds, corners[self._immersive_corner]
 
+        inset = corners[self._immersive_corner]
+        side, edge = QRectF(bounds), QRectF(bounds)
+        if inset.center().x() > bounds.center().x():
+            side.setRight(inset.left() - 8)
+        else:
+            side.setLeft(inset.right() + 8)
+        if inset.center().y() > bounds.center().y():
+            edge.setBottom(inset.top() - 8)
+        else:
+            edge.setTop(inset.bottom() + 8)
+        # When enough letterbox room exists, shift the full-size camera away from
+        # the inset. An inset-only update can then keep the camera backing pixels.
+        for area in (side, edge):
+            if area.width() >= fitted.width() and area.height() >= fitted.height():
+                return area, inset
+
         hand_bounds: list[QRectF] = []
         for hand in self._hands:
             points = [
@@ -233,16 +269,6 @@ class PictureInPicture(QWidget):
                 return bounds, corners[index]
 
         # If the hands cover every corner, reserve only the better of a side or an edge.
-        inset = corners[self._immersive_corner]
-        side, edge = QRectF(bounds), QRectF(bounds)
-        if inset.center().x() > bounds.center().x():
-            side.setRight(inset.left() - 8)
-        else:
-            side.setLeft(inset.right() + 8)
-        if inset.center().y() > bounds.center().y():
-            edge.setBottom(inset.top() - 8)
-        else:
-            edge.setTop(inset.bottom() + 8)
         main = max((side, edge), key=lambda area: self._fit(area, main_image).width())
         return main, inset
 
@@ -284,7 +310,7 @@ class PictureInPicture(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if self._immersive:
-            self._paint_immersive(painter)
+            self._paint_immersive(painter, event.rect())
             return
         bounds = self._bounds()
         painter.setPen(QPen(QColor("#4b3b2e")))
@@ -314,18 +340,33 @@ class PictureInPicture(QWidget):
 
         self._paint_inset(painter, inset, title)
 
-    def _paint_immersive(self, painter: QPainter) -> None:
-        painter.fillRect(self.rect(), QColor("#000000"))
+    def _paint_immersive(self, painter: QPainter, dirty: QRect) -> None:
+        painter.fillRect(dirty, QColor("#000000"))
         main, inset = self._immersive_layout()
-        self._draw_feed(
-            painter,
-            main,
-            main.adjusted(12, 12, -12, -12),
-            camera=self.camera_main,
-            clip_radius=0,
-            excluded=inset,
+        inset_damage = inset.adjusted(-4, -4, 4, 4).toAlignedRect()
+        camera_region = (
+            self._fit(main, self._camera).toAlignedRect()
+            if self.camera_main and not self._camera.isNull()
+            else QRect()
         )
+        inset_only = (
+            inset_damage == self._painted_inset
+            and camera_region == self._painted_camera
+            and self._separate_inset()
+            and inset_damage.contains(dirty)
+        )
+        if not inset_only:
+            self._draw_feed(
+                painter,
+                main,
+                main.adjusted(12, 12, -12, -12),
+                camera=self.camera_main,
+                clip_radius=0,
+                excluded=inset,
+            )
         self._paint_inset(painter, inset, self._title or "操作目標")
+        self._painted_inset = inset_damage
+        self._painted_camera = camera_region
 
     def _paint_inset(self, painter: QPainter, inset: QRectF, title: str) -> None:
         self._rounded_fill(painter, inset.adjusted(-2, -2, 2, 2), "#0c0a08", 9)
@@ -428,10 +469,17 @@ class PictureInPicture(QWidget):
         show_hint: bool = True,
     ) -> None:
         fitted = PictureInPicture._fit(rect, image)
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, clip_radius, clip_radius)
+        # Side reservation may center the image on a fractional device pixel.
+        # Align its origin so whole-pixel spans remain fully covered.
+        dpr = painter.device().devicePixelRatioF()
+        fitted.moveTopLeft(
+            QPointF(round(fitted.left() * dpr) / dpr, round(fitted.top() * dpr) / dpr)
+        )
         painter.save()
-        painter.setClipPath(clip)
+        if clip_radius:
+            clip = QPainterPath()
+            clip.addRoundedRect(rect, clip_radius, clip_radius)
+            painter.setClipPath(clip)
         painter.drawImage(fitted, image)
         painter.setClipRect(fitted, Qt.ClipOperation.IntersectClip)
         if camera:

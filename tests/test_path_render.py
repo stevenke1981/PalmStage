@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
@@ -81,3 +83,71 @@ def test_comet_only_renders_an_active_stroke_and_respects_disabled_styles() -> N
     completed = painted_frame()
     assert completed.pixelColor(tip_x + 8, tip_y) == ground
     assert completed.pixelColor(tip_x, tip_y) != ground
+
+
+def test_completed_cache_reuses_ink_and_invalidates_when_geometry_or_style_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawing = AirDrawing()
+    drawing.start()
+    for index in range(9):
+        drawing.update((Hand(((0.2 + index * 0.04, 0.25, 0),) * 21),), index / 30)
+    drawing.stop()
+    renderer = PathRenderer()
+    paint_paths = Mock(wraps=renderer._cache_strokes)
+    monkeypatch.setattr(renderer, "_cache_strokes", paint_paths)
+    canvas = QImage(640, 480, QImage.Format.Format_RGB32)
+    view = QRectF(canvas.rect())
+
+    def paint(color: str) -> QImage:
+        canvas.fill(QColor(color))
+        with QPainter(canvas) as painter:
+            renderer.paint(painter, view, drawing)
+        return canvas.copy()
+
+    assert paint("#223344").pixelColor(4, 4) == QColor("#223344")
+    assert paint_paths.call_count == 1
+    assert paint("#776655").pixelColor(4, 4) == QColor("#776655")
+    assert paint_paths.call_count == 1
+
+    drawing.show_lines = False
+    dots = paint("#101010")
+    assert paint_paths.call_count == 2
+    assert dots.pixelColor(128, 120) != QColor("#101010")
+    view.moveTop(30)
+    moved = paint("#101010")
+    assert paint_paths.call_count == 3
+    assert moved.pixelColor(128, 120) == QColor("#101010")
+    assert moved.pixelColor(128, 150) != QColor("#101010")
+
+    drawing.clear()
+    assert paint("#101010").pixelColor(128, 150) == QColor("#101010")
+    assert paint_paths.call_count == 3
+
+
+def test_gold_markers_stay_above_a_new_crossing_line_and_chunks_join() -> None:
+    drawing = AirDrawing()
+    drawing.start()
+    for index in range(9):
+        drawing.update((Hand(((0.3 + index * 0.05, 0.5, 0),) * 21),), index / 30)
+    drawing.break_stroke()
+    # A dense but offset series crosses the middle gold point without another
+    # sample at that exact pixel, and continues far enough to commit a chunk.
+    for index in range(51):
+        drawing.update(
+            (Hand(((0.5, 0.214 + index * 0.011, 0),) * 21),), (10 + index) / 30
+        )
+    image = QImage(640, 480, QImage.Format.Format_RGB32)
+    ground = QColor("#182832")
+    image.fill(ground)
+    with QPainter(image) as painter:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        PathRenderer().paint(painter, QRectF(image.rect()), drawing)
+
+    crossing = image.pixelColor(320, 240)
+    assert crossing.red() > crossing.green() > crossing.blue() + 65
+    # Adjacent pixels on both sides of the first block boundary stay colored.
+    for y in range(258, 279):
+        assert image.pixelColor(320, y) != ground
+    # Starting a new stroke never links the previous end to its new start.
+    assert image.pixelColor(385, 180) == ground

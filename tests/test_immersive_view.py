@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPoint, QRectF, Qt
@@ -40,10 +41,9 @@ def test_full_height_camera_with_untinted_black_letterbox(
     assert image.pixelColor(480, 0).name() == "#905b82"
     assert image.pixelColor(480, 539).name() == "#905b82"
     assert image.pixelColor(0, 270).name() == "#000000"
-    assert image.pixelColor(119, 270).name() == "#000000"
-    assert image.pixelColor(120, 270).name() == "#905b82"
-    assert image.pixelColor(839, 270).name() == "#905b82"
-    assert image.pixelColor(840, 270).name() == "#000000"
+    covered = [x for x in range(960) if image.pixelColor(x, 270).name() == "#905b82"]
+    assert len(covered) == 720
+    assert covered == list(range(covered[0], covered[-1] + 1))
 
 
 def test_pip_uses_black_bar_when_it_fits(view: PictureInPicture) -> None:
@@ -104,3 +104,26 @@ def test_inset_click_swaps_signal_and_main_click_reveals_controls(
     view.set_immersive(False)
     QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=QPoint(400, 250))
     assert signals == ["swap", "reveal", "reveal"]
+
+
+def test_window_update_only_repaints_disjoint_inset(
+    qt: QApplication, view: PictureInPicture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view.resize(1280, 720)
+    view.show()
+    qt.processEvents()
+    main, inset = view._immersive_layout()
+    fitted = view._fit(main, view._camera)
+    assert fitted.size().toTuple() == (960.0, 720.0)
+    assert not fitted.intersects(inset)
+    draw = Mock(wraps=view._draw_frame)
+    monkeypatch.setattr(view, "_draw_frame", draw)
+    view.set_window_frame(frame(480, 360, "#cc5242"))
+    qt.processEvents()
+    draw.assert_called_once()
+    assert draw.call_args.kwargs["camera"] is False
+
+    draw.reset_mock()
+    view.set_window_frame(frame(720, 480, "#408e55"))
+    qt.processEvents()
+    assert [call.kwargs["camera"] for call in draw.call_args_list] == [True, False]

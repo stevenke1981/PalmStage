@@ -264,3 +264,16 @@ def test_stop_clears_title_and_pixels_and_releases_timer_and_source(
     preview.foreground = 33
     preview.preview.refresh()
     assert preview.started == [11]
+
+
+def test_new_video_timestamp_with_unchanged_content_does_not_deliver_duplicate(
+    preview: PreviewHarness,
+) -> None:
+    preview.preview.refresh()
+    preview.sample(video_frame(100))
+    published = len(preview.frames)
+    preview.sample(video_frame(142))
+    assert len(preview.frames) == published
+    preview.sample(video_frame(184, "#113355"))
+    assert len(preview.frames) == published + 1
+    assert preview.frames[-1].pixelColor(4, 4) == QColor("#113355")

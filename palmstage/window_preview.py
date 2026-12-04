@@ -39,6 +39,7 @@ class WindowPreview(QObject):
         self._name = ""
         self._level = native._integrity(os.getpid())
         self._last_frame = -1
+        self._last_image = QImage()
         self._retry_at = 0.0
         self._first_frame_deadline = 0.0
         self._timer = QTimer(self)
@@ -142,6 +143,7 @@ class WindowPreview(QObject):
                 self.frame_ready.emit(QImage())
                 self._set_status("正在等待操作視窗畫面…")
                 self._last_frame = -1
+                self._last_image = QImage()
             elif monotonic() >= self._first_frame_deadline:
                 self._unavailable()
             return
@@ -155,7 +157,11 @@ class WindowPreview(QObject):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.FastTransformation,
             )
-        self.frame_ready.emit(image)
+        # The OS can timestamp a fresh capture even when its pixels are unchanged.
+        # Qt compares the scaled image in C++, avoiding an otherwise pointless repaint.
+        if image != self._last_image:
+            self._last_image = image
+            self.frame_ready.emit(image)
 
     def _release(self) -> None:
         self._timer.stop()
@@ -167,6 +173,7 @@ class WindowPreview(QObject):
             self._foreign.deleteLater()
         self._capture = self._sink = self._session = self._foreign = None
         self._last_frame = -1
+        self._last_image = QImage()
 
     def stop(self) -> None:
         self._release()

@@ -1,11 +1,12 @@
 """Draw projected index-finger strokes in the fitted camera image."""
 
 from collections.abc import Sequence
-from math import hypot
+from math import ceil, hypot
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
+    QImage,
     QLinearGradient,
     QPainter,
     QPen,
@@ -13,7 +14,7 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 
-from .airdraw import AirDrawing
+from .airdraw import AirDrawing, Point
 
 PATH_STROKES = (
     (QColor(253, 46, 166, 39), 9.0),
@@ -30,63 +31,185 @@ PATH_POINTS = (
 
 class PathRenderer:
     def __init__(self) -> None:
-        self._revision = -1
+        self._key: tuple[AirDrawing, QRectF, float, int, bool, bool, bool] | None = None
         self._rect = QRectF()
-        self._strokes: list[QPolygonF] = []
-        self._faces: list[QPolygonF] = []
-        self._markers: list[QPolygonF] = []
+        self._underlay = QImage()
+        self._markers = QImage()
+        self._chunk_end = 0
 
     def paint(self, painter: QPainter, rect: QRectF, drawing: AirDrawing) -> None:
-        scale = max(0.7, min(rect.width() / 640, 2))
-        if self._revision != drawing.revision or rect != self._rect:
-            self._rect = QRectF(rect)
-            self._revision = drawing.revision
-            self._strokes = [self._project(stroke) for stroke in drawing.strokes]
-            self._markers = [
-                self._spaced_points(stroke, 8 * scale) for stroke in self._strokes
-            ]
-            self._faces = [self._project(face) for face in drawing.filled_faces]
-        if not self._strokes:
+        if not drawing.strokes or not (
+            drawing.fill_faces or drawing.show_lines or drawing.show_points
+        ):
+            self._key = None
+            self._underlay = QImage()
+            self._markers = QImage()
             return
+
+        tail = drawing.active_tail
+        recent = drawing.strokes[-1] if tail else ()
+        completed = drawing.strokes[:-1] if tail else drawing.strokes
+        area = rect.toAlignedRect()
+        if area.isEmpty():
+            return
+        scale = max(0.7, min(rect.width() / 640, 2))
+        dpr = min(
+            painter.device().devicePixelRatioF(),
+            4096 / max(area.width(), area.height()),
+        )
+        key = (
+            drawing,
+            QRectF(rect),
+            dpr,
+            drawing.revision - len(recent),
+            drawing.fill_faces,
+            drawing.show_lines,
+            drawing.show_points,
+        )
+        if key != self._key:
+            self._key = key
+            self._rect = QRectF(rect)
+            self._underlay = QImage()
+            self._markers = QImage()
+            self._chunk_end = 0
+            if completed:
+                self._cache_strokes(
+                    area, dpr, completed, drawing.filled_faces, scale, drawing
+                )
+
+        moving = bool(recent) and (drawing.show_lines or drawing.show_points)
+        active = QPolygonF()
+        if moving:
+            active = self._commit_active(area, dpr, recent, scale, drawing)
+
         painter.save()
         try:
-            painter.setPen(Qt.PenStyle.NoPen)
-            if drawing.fill_faces:
-                glow = QLinearGradient(rect.topLeft(), rect.bottomRight())
-                glow.setColorAt(0, QColor(56, 163, 255, 69))
-                glow.setColorAt(0.48, QColor(47, 135, 255, 84))
-                glow.setColorAt(1, QColor(72, 103, 251, 76))
-                painter.setBrush(glow)
-                for face in self._faces:
-                    painter.drawPolygon(face, Qt.FillRule.OddEvenFill)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            if drawing.show_lines:
-                for color, width in PATH_STROKES:
-                    painter.setPen(
-                        QPen(
-                            color,
-                            width * scale,
-                            c=Qt.PenCapStyle.RoundCap,
-                            j=Qt.PenJoinStyle.RoundJoin,
-                        )
-                    )
-                    for stroke in self._strokes:
-                        painter.drawPolyline(stroke)
-            if drawing.show_points:
-                for color, width in PATH_POINTS:
-                    painter.setPen(
-                        QPen(color, width * scale, c=Qt.PenCapStyle.RoundCap)
-                    )
-                    for points in (
-                        self._markers if drawing.show_lines else self._strokes
-                    ):
-                        painter.drawPoints(points)
-            if drawing.show_lines or drawing.show_points:
-                active_tail = drawing.active_tail
-                if active_tail:
-                    self._comet(painter, self._project(active_tail), scale, drawing)
+            painter.setClipRect(rect, Qt.ClipOperation.IntersectClip)
+            if not self._underlay.isNull():
+                painter.drawImage(area.topLeft(), self._underlay)
+            if moving and drawing.show_lines:
+                self._paint_paths(painter, (active,), (), scale)
+            if not self._markers.isNull():
+                painter.drawImage(area.topLeft(), self._markers)
+            if moving and drawing.show_points:
+                self._paint_markers(painter, (active,), scale, drawing.show_lines)
+            if moving:
+                self._comet(painter, self._project(tail), scale, drawing)
         finally:
             painter.restore()
+
+    @staticmethod
+    def _new_layer(area: QRect, dpr: float) -> QImage:
+        image = QImage(
+            ceil(area.width() * dpr),
+            ceil(area.height() * dpr),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        image.setDevicePixelRatio(dpr)
+        image.fill(Qt.GlobalColor.transparent)
+        return image
+
+    @staticmethod
+    def _position_layer(painter: QPainter, area: QRect) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(-area.x(), -area.y())
+
+    def _cache_strokes(
+        self,
+        area: QRect,
+        dpr: float,
+        strokes: Sequence[Sequence[Point]],
+        faces: Sequence[Sequence[Point]],
+        scale: float,
+        drawing: AirDrawing,
+    ) -> None:
+        projected = (
+            [self._project(stroke) for stroke in strokes]
+            if drawing.show_lines or drawing.show_points
+            else []
+        )
+        filled = faces if drawing.fill_faces else ()
+        # A separate marker layer keeps completed gold dots above newly drawn lines.
+        if drawing.show_lines or filled:
+            if self._underlay.isNull():
+                self._underlay = self._new_layer(area, dpr)
+            with QPainter(self._underlay) as layer:
+                self._position_layer(layer, area)
+                self._paint_paths(
+                    layer, projected if drawing.show_lines else (), filled, scale
+                )
+        if drawing.show_points:
+            if self._markers.isNull():
+                self._markers = self._new_layer(area, dpr)
+            with QPainter(self._markers) as layer:
+                self._position_layer(layer, area)
+                self._paint_markers(layer, projected, scale, drawing.show_lines)
+
+    def _commit_active(
+        self,
+        area: QRect,
+        dpr: float,
+        recent: Sequence[Point],
+        scale: float,
+        drawing: AirDrawing,
+    ) -> QPolygonF:
+        chunk_size = 32
+        # Keep several points live so joints near the tip stay continuous.
+        commit_until = ((len(recent) - 3) // chunk_size) * chunk_size
+        while self._chunk_end < commit_until:
+            stop = self._chunk_end + chunk_size
+            # Share the seam point to keep the line connected across chunks.
+            segment = recent[max(0, self._chunk_end - 1) : stop]
+            self._cache_strokes(area, dpr, (segment,), (), scale, drawing)
+            self._chunk_end = stop
+        return self._project(recent[max(0, self._chunk_end - 1) :])
+
+    def _paint_paths(
+        self,
+        painter: QPainter,
+        strokes: Sequence[QPolygonF],
+        faces: Sequence[Sequence[Point]],
+        scale: float,
+    ) -> None:
+        if faces:
+            glow = QLinearGradient(self._rect.topLeft(), self._rect.bottomRight())
+            glow.setColorAt(0, QColor(56, 163, 255, 69))
+            glow.setColorAt(0.48, QColor(47, 135, 255, 84))
+            glow.setColorAt(1, QColor(72, 103, 251, 76))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            for face in faces:
+                painter.drawPolygon(self._project(face), Qt.FillRule.OddEvenFill)
+        if strokes:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for color, width in PATH_STROKES:
+                painter.setPen(
+                    QPen(
+                        color,
+                        width * scale,
+                        c=Qt.PenCapStyle.RoundCap,
+                        j=Qt.PenJoinStyle.RoundJoin,
+                    )
+                )
+                for stroke in strokes:
+                    painter.drawPolyline(stroke)
+
+    def _paint_markers(
+        self,
+        painter: QPainter,
+        strokes: Sequence[QPolygonF],
+        scale: float,
+        spaced: bool,
+    ) -> None:
+        points = (
+            [self._spaced_points(stroke, 8 * scale) for stroke in strokes]
+            if spaced
+            else strokes
+        )
+        for color, width in PATH_POINTS:
+            painter.setPen(QPen(color, width * scale, c=Qt.PenCapStyle.RoundCap))
+            for markers in points:
+                painter.drawPoints(markers)
 
     @staticmethod
     def _spaced_points(stroke: QPolygonF, spacing: float) -> QPolygonF:
